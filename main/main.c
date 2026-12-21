@@ -40,6 +40,10 @@
 #include "esp_vfs_fat.h"
 #include "hal/usb_serial_jtag_ll.h"
 #include "sdmmc_cmd.h"
+#include "driver/sdmmc_host.h"
+#include "esp_lcd_panel_ops.h"
+
+extern esp_err_t vusb_bridge_start(sdmmc_card_t *card);
 
 /* ---- Cardputer ADV pinout (from M5Stack docs / Launcher) ---- */
 #define PIN_SD_CS    12
@@ -125,6 +129,60 @@ static esp_err_t mount_sd(void)
     slot.host_id = host.slot;
 
     return esp_vfs_fat_sdspi_mount(MOUNT_POINT, &host, &slot, &mount_cfg, &s_card);
+}
+
+/* raw SD mount for the vusb block bridge (no FatFs): the host owns the FS.
+ * Uses the same SPI bus/device setup as mount_sd() and a retry loop with a
+ * power cycle (GPIO5) because the card sometimes fails the first init. */
+static sdmmc_card_t *mount_sd_raw(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << PIN_SD_PWR,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+
+    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    host.max_freq_khz = 20000;
+    spi_bus_config_t bus = {
+        .mosi_io_num = PIN_SD_MOSI,
+        .miso_io_num = PIN_SD_MISO,
+        .sclk_io_num = PIN_SD_SCK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = XFER_CHUNK,
+    };
+    esp_err_t err = spi_bus_initialize(host.slot, &bus, SPI_DMA_CH_AUTO);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return NULL;
+
+    sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
+    slot.gpio_cs = PIN_SD_CS;
+    slot.host_id = host.slot;
+
+    sdspi_dev_handle_t dev = 0;
+    if (sdspi_host_init_device(&slot, &dev) != ESP_OK) return NULL;
+    host.slot = dev;
+
+    for (int attempt = 0; attempt < 5; attempt++) {
+        gpio_set_level(PIN_SD_PWR, 0);
+        vTaskDelay(pdMS_TO_TICKS(80));
+        gpio_set_level(PIN_SD_PWR, 1);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        sdmmc_card_t *card = malloc(sizeof(sdmmc_card_t));
+        if (!card) return NULL;
+        err = sdmmc_card_init(&host, card);
+        if (err == ESP_OK) {
+            out("[shelf] raw SD init ok (attempt %d, sectors=%llu)\n", attempt,
+                (unsigned long long)card->csd.capacity);
+            return card;
+        }
+        free(card);
+        out("[shelf] raw SD init attempt %d failed: %s\n", attempt, esp_err_to_name(err));
+    }
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -576,15 +634,16 @@ void app_main(void)
     out("[shelf] bypass-reader Cardputer ADV shelf\n");
     keyboard_init();
 
-    esp_err_t err = mount_sd();
-    if (err != ESP_OK) {
-        snprintf(s_status, sizeof s_status, "SD mount failed (%s)", esp_err_to_name(err));
-        out("[shelf] SD mount failed: %s\n", esp_err_to_name(err));
+    sdmmc_card_t *raw = mount_sd_raw();
+    if (!raw) {
+        snprintf(s_status, sizeof s_status, "SD mount failed");
+        out("[shelf] SD mount failed\n");
         redraw();
     } else {
-        snprintf(s_status, sizeof s_status, "READY");
-        out("[shelf] SD mounted at %s\n", MOUNT_POINT);
-        reload();
+        snprintf(s_status, sizeof s_status, "vusb READY");
+        out("[shelf] SD raw mounted, starting vusb bridge\n");
+        vusb_bridge_start(raw);
+        redraw();
     }
 
     for (;;) {
