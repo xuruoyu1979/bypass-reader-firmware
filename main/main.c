@@ -30,6 +30,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_master.h"
 #include "esp_err.h"
@@ -395,33 +396,91 @@ static void reload(void)
     redraw();
 }
 
-/* ------------------------------------------------------------------ */
-/* keys: arrows; 1 = 'q'/'Bksp' style on Cardputer's 56-key keyboard   */
-/* Cardputer keyboard reports plain ASCII: arrows are FN+; and FN+,  etc */
-/* ------------------------------------------------------------------ */
-static int key_decode(uint8_t c)
-{
-    switch (c) {
-    case ';': return 'U';   /* up    */
-    case '.': return 'D';   /* down  */
-    case ',': return 'L';   /* left  */
-    case '/': return 'R';   /* right */
-    case '\r':
-    case '\n': return 'E';  /* enter */
-    case 0x7f:
-    case '\b': return 'B';  /* backspace */
-    case '`': return 'X';   /* esc */
-    case ' ': return 'E';
-    default: return 0;
-    }
-}
-
 static void edit_enter(void)
 {
     s_edit = 1;
     s_edit_len = 0;
     s_edit_buf[0] = '\0';
     redraw();
+}
+
+/*
+ * Cardputer ADV keyboard = TCA8418 I2C controller (addr 0x34, SDA=8, SCL=9,
+ * INT=11).  Raw register events are 1..80: key = (event-1)%8 (col) and
+ * (event-1)/8 (row).  Scan positions from the M5Cardputer / Launcher ADV
+ * documentation (0xB4=up ... 0xB7=right and 0xB0=enter are the *old*
+ * GPIO-matrix codes; the ADV uses matrix positions):
+ *   up    row 0 col 1 -> event 2
+ *   down  row 0 col 2 -> event 3
+ *   left  row 0 col 3 -> event 4
+ *   right row 0 col 4 -> event 5
+ *   enter row 0 col 6 -> event 7
+ *   esc   row 0 col 0 -> event 1  (the ` key / Fn+` on the ADV layout)
+ * (Launcher's CardputerADV.md keycodes 0x36/0x39/0x3A/0x40/0x43/0x01 are
+ *  the same matrix positions expressed as (row+3)<<4|col.)
+ */
+static int tca_event_to_key(uint8_t ev)
+{
+    if (ev == 0 || ev > 80)
+        return 0;
+    int pos = ev - 1;
+    int row = pos / 8, col = pos % 8;
+    if (row == 0 && col == 1) return 'U';
+    if (row == 0 && col == 2) return 'D';
+    if (row == 0 && col == 3) return 'L';
+    if (row == 0 && col == 4) return 'R';
+    if (row == 0 && col == 6) return 'E';
+    if (row == 0 && col == 0) return 'X';
+    return 0;
+}
+
+static i2c_master_bus_handle_t s_i2c;
+static i2c_master_dev_handle_t s_kbd;
+static uint8_t tca_read_reg(uint8_t reg)
+{
+    uint8_t v = 0;
+    i2c_master_transmit_receive(s_kbd, &reg, 1, &v, 1, 50);
+    return v;
+}
+static void tca_write_reg(uint8_t reg, uint8_t v)
+{
+    uint8_t b[2] = { reg, v };
+    i2c_master_transmit(s_kbd, b, 2, 50);
+}
+
+static void keyboard_init(void)
+{
+    i2c_master_bus_config_t buscfg = {
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = 8,
+        .scl_io_num = 9,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    esp_err_t err = i2c_new_master_bus(&buscfg, &s_i2c);
+    if (err != ESP_OK) {
+        out("[shelf] i2c bus init failed: %s\n", esp_err_to_name(err));
+        return;
+    }
+    i2c_device_config_t devcfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = 0x34,
+        .scl_speed_hz = 100000,
+    };
+    if (i2c_master_bus_add_device(s_i2c, &devcfg, &s_kbd) != ESP_OK) {
+        out("[shelf] TCA8418 add failed\n");
+        s_kbd = NULL;
+        return;
+    }
+    /* TCA8418: config 0x01 = 0x01 (scan enabled + key lock?), int enable 0x02,
+     * key event count reg 0x03, FIFO first event reg 0x04.  Keep it simple:
+     * enable key events (KE) and scan, clear any stale events. */
+    tca_write_reg(0x01, 0x01);      /* CFG: AI=0, GPI=0, KE=1, scan */
+    tca_write_reg(0x02, 0x01);      /* INT_EN: KEV */
+    for (int i = 0; i < 16; i++)    /* drain stale events */
+        (void)tca_read_reg(0x04);
+    out("[shelf] TCA8418 keyboard init done\n");
 }
 
 static void edit_commit(void)
@@ -515,6 +574,7 @@ void app_main(void)
     lcd_init();
     redraw();
     out("[shelf] bypass-reader Cardputer ADV shelf\n");
+    keyboard_init();
 
     esp_err_t err = mount_sd();
     if (err != ESP_OK) {
@@ -528,49 +588,114 @@ void app_main(void)
     }
 
     for (;;) {
-        uint8_t c;
-        if (usb_serial_jtag_ll_read_rxfifo(&c, 1) != 1) {
-            vTaskDelay(pdMS_TO_TICKS(5));
-            continue;
-        }
-        if (s_edit) {
-            if (c == '\r' || c == '\n') {
-                handle_key('E');
-            } else if (c == 0x7f || c == '\b') {
-                if (s_edit_len > 0)
-                    s_edit_buf[--s_edit_len] = '\0';
-                redraw();
-            } else if (c >= 0x20 && c < 0x7f) {
-                if (s_new_file) {
-                    if (s_edit_len + 1 < NAME_MAX_LEN - 1) {
-                        s_edit_buf[s_edit_len++] = (char)c;
-                        s_edit_buf[s_edit_len] = '\0';
-                        snprintf(s_edit_name, sizeof s_edit_name, "%s", s_edit_buf);
-                    }
-                } else if (s_edit_len + 1 < (int)sizeof s_edit_buf) {
-                    s_edit_buf[s_edit_len++] = (char)c;
-                    s_edit_buf[s_edit_len] = '\0';
+        /* ---- keyboard: TCA8418 FIFO (register 0x03 = event count) ---- */
+        if (s_kbd) {
+            int cnt = tca_read_reg(0x03) & 0x0f;
+            while (cnt-- > 0) {
+                uint8_t ev = tca_read_reg(0x04);
+                if (ev & 0x80) {            /* release event */
+                    continue;
                 }
-                redraw();
-            } else if (c == 0x1b) {
-                s_edit = 0;
-                s_new_file = 0;
-                redraw();
+                int k = tca_event_to_key(ev);
+                if (!k)
+                    continue;
+                if (s_edit) {
+                    if (k == 'E') {
+                        edit_commit();
+                    } else if (k == 'X') {
+                        s_edit = 0;
+                        s_new_file = 0;
+                        redraw();
+                    }
+                } else {
+                    handle_key(k);
+                }
             }
-            continue;
         }
-        {
-            int k = key_decode(c);
-            if (!k) {
-                /* direct ASCII commands on serial console */
-                if (c == 'q' || c == 'Q') {
-                    out("[shelf] bye\n");
+        /* ---- serial console: line commands (USB-Serial-JTAG) ---- */
+        uint8_t c;
+        if (usb_serial_jtag_ll_read_rxfifo(&c, 1) == 1) {
+            static char line[256];
+            static int len;
+            if (c == '\r' || c == '\n') {
+                line[len] = '\0';
+                len = 0;
+                if (line[0] == '\0') {
+                    /* ignore */
+                } else if (!strcmp(line, "ls")) {
+                    for (int i = 0; i < s_count; i++)
+                        out("%c %ld %s\n", s_entries[i].is_dir ? 'D' : 'F',
+                            s_entries[i].size, s_entries[i].name);
+                    out("END\n");
+                } else if (!strcmp(line, "pwd")) {
+                    out("%s\n", s_cwd);
+                } else if (!strcmp(line, "cd /")) {
+                    strcpy(s_cwd, "/");
+                    s_sel = 0;
+                    reload();
+                } else if (!strncmp(line, "cat ", 4)) {
+                    char full[512];
+                    snprintf(full, sizeof full, "%.32s/%.400s", MOUNT_POINT, line + 4);
+                    FILE *f = fopen(full, "rb");
+                    if (!f) {
+                        out("ERR open\n");
+                    } else {
+                        char b[128];
+                        size_t n;
+                        while ((n = fread(b, 1, sizeof b, f)) > 0)
+                            fwrite(b, 1, n, stdout);
+                        fclose(f);
+                        out("\nEND\n");
+                    }
+                } else if (!strcmp(line, "help")) {
+                    out("ls | cat <path> | pwd | cd / | mkdir <dir> | "
+                        "append <path> <text> | touch <path> | df | reboot\n");
+                } else if (!strncmp(line, "mkdir ", 6)) {
+                    char full[512];
+                    snprintf(full, sizeof full, "%.32s/%.400s", MOUNT_POINT, line + 6);
+                    out(mkdir(full, 0775) == 0 || errno == EEXIST ? "OK\n" : "ERR\n");
+                } else if (!strncmp(line, "touch ", 6)) {
+                    char full[512];
+                    snprintf(full, sizeof full, "%.32s/%.400s", MOUNT_POINT, line + 6);
+                    FILE *f = fopen(full, "ab");
+                    if (f) { fclose(f); out("OK\n"); } else out("ERR\n");
+                } else if (!strncmp(line, "append ", 7)) {
+                    char *p = line + 7;
+                    char *sp = strchr(p, ' ');
+                    if (!sp) out("ERR\n");
+                    else {
+                        *sp = '\0';
+                        char full[512];
+                        snprintf(full, sizeof full, "%.32s/%.400s", MOUNT_POINT, p);
+                        FILE *f = fopen(full, "ab");
+                        if (!f) out("ERR open\n");
+                        else {
+                            fwrite(sp + 1, 1, strlen(sp + 1), f);
+                            fwrite("\n", 1, 1, f);
+                            fclose(f);
+                            out("OK\n");
+                        }
+                    }
+                } else if (!strcmp(line, "df")) {
+                    uint64_t total = 0, freeb = 0;
+                    if (esp_vfs_fat_info(MOUNT_POINT, &total, &freeb) == ESP_OK)
+                        out("total=%llu free=%llu\n", (unsigned long long)total,
+                            (unsigned long long)freeb);
+                    else
+                        out("ERR\n");
+                } else if (!strcmp(line, "reboot")) {
+                    out("rebooting\n");
                     vTaskDelay(pdMS_TO_TICKS(100));
                     esp_restart();
+                } else {
+                    out("ERR unknown\n");
                 }
-                continue;
+            } else if (c >= 0x20 && c < 0x7f && len < (int)sizeof line - 1) {
+                line[len++] = (char)c;
+            } else if (c == 0x08 || c == 0x7f) {
+                if (len > 0) len--;
             }
-            handle_key(k);
         }
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
