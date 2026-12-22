@@ -91,6 +91,10 @@ static void tx_next(void)
             uint32_t n = (uint32_t)(s_data_len - s_data_off);
             if (n > room) n = room;
             if (n > 64) n = 64;
+            /* Never finish a transfer on an exact 64-byte packet boundary:
+             * TinyUSB then appends a ZLP whose zero-length completion the
+             * host's length-based reads would swallow as the next reply. */
+            if (n == 64 && n == (uint32_t)(s_data_len - s_data_off)) n = 63;
             tud_vendor_n_write(0, s_buf + s_data_off, n);
             s_data_off += (int)n;
             tud_vendor_n_flush(0);
@@ -110,6 +114,18 @@ static void start_reply(uint16_t status, uint32_t tag, int data_len)
     s_data_off = 0;
     s_state = ST_TX_HDR;
     tx_next();
+}
+
+static void vusb_dl_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(400));
+    /* ROM download mode on ESP32-S3: RTC_CNTL_OPTION1_REG.FORCE_DOWNLOAD_BOOT
+     * (same path esp_usb_console_before_restart uses for REBOOT_BOOTLOADER) */
+    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_restart();
+    vTaskDelete(NULL);
 }
 
 static void handle_request(void)
@@ -146,9 +162,9 @@ static void handle_request(void)
         break;
     case 0xFE:   /* dev extension: reboot into ROM download mode (for reflashing) */
         start_reply(VUSB_STATUS_OK, q->tag, 0);
-        vTaskDelay(pdMS_TO_TICKS(200));
-        REG_SET_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
-        esp_restart();
+        /* don't restart from inside the TinyUSB rx callback: let the reply
+         * transaction finish first, then force download boot from a task */
+        xTaskCreate(vusb_dl_task, "vusb_dl", 2048, NULL, 3, NULL);
         break;
     default:
         start_reply(VUSB_STATUS_EINVAL, q->tag, 0);
